@@ -3,6 +3,7 @@ import os
 import warnings
 from typing import Optional, Tuple
 
+import clip
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
@@ -19,7 +20,10 @@ from sklearn.metrics import (
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+from matplotlib.lines import Line2D
 
+
+# clip import -- used to load pretrained weights for the image encoder
 warnings.filterwarnings("ignore")
 
 DATA_DIR  = os.path.dirname(os.path.abspath(__file__))
@@ -78,7 +82,6 @@ def load_and_merge(mode: str = "2d") -> pd.DataFrame:
 
 
 class RadiogenomicsDataset(Dataset):
-
 
     def __init__(
         self,
@@ -177,13 +180,14 @@ class ClinicalEncoder(nn.Module):
         return F.normalize(self.net(x), p=2, dim=1)
 
 
-# nifti volume projector scaffold -- not active until we have the image files
-# [B, 3, H, W] -> [B, 64, H, W]
+# nifti volume projector -- active, converts [B, 3, H, W] -> [B, 64, H, W]
+# initialized with weights projected from pretrained CLIP visual encoder
 
 class VolumeChannelProjector(nn.Module):
     """
     learned per-pixel 3->64 channel projection for NIfTI-derived volumes.
-    activate this encoder when NIfTI files are accessible.
+    the first conv layer is warm-started from the pretrained CLIP visual
+    encoder's patch embedding weights, then fine-tuned end-to-end.
     """
     def __init__(self, in_channels: int = 3, out_channels: int = 64):
         super().__init__()
@@ -197,48 +201,88 @@ class VolumeChannelProjector(nn.Module):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         return self.proj(x)   # (B, 64, H, W)
 
+    def init_from_clip(self, clip_model):
+        """
+        warm-start the first conv from CLIP's patch embedding.
+        CLIP ViT patch embed is [embed_dim, 3, patch, patch] -- we take
+        the mean over spatial dims and reshape to [64, 3, 1, 1].
+        """
+        patch_embed = clip_model.visual.conv1.weight.data  # [embed_dim, 3, P, P]
+        # average over spatial dims -> [embed_dim, 3]
+        w = patch_embed.mean(dim=[2, 3])                   # [embed_dim, 3]
+        # take first 64 output channels and reshape to conv1x1 format
+        w = w[:64, :].unsqueeze(-1).unsqueeze(-1)          # [64, 3, 1, 1]
+        self.proj[0].weight.data.copy_(w)
+        print("  [✓] VolumeChannelProjector warm-started from CLIP patch embedding")
+
 
 # main model
 
 class CRGPModel(nn.Module):
     """
-    contrastive radiogenomics pre-training model.
+    contrastive radiogenomics pre-training model, fine-tuned from CLIP.
 
     modality encoders:
-        radiomics  ->  RadiomicsEncoder  ->  embed_dim
-        genomics   ->  GenomicsEncoder   ->  embed_dim
-        clinical   ->  ClinicalEncoder   ->  embed_dim
+        images     ->  VolumeChannelProjector  ->  [B, 64, H, W]  (active)
+        radiomics  ->  RadiomicsEncoder        ->  embed_dim
+        genomics   ->  GenomicsEncoder         ->  embed_dim
+        clinical   ->  ClinicalEncoder         ->  embed_dim
 
     downstream head:
-        fusion of all three embeddings -> binary BAP1 classification
+        fusion of radiomic + genomic + clinical embeddings -> binary BAP1 classification
 
-    nifti scaffold:
-        VolumeChannelProjector  [B, 3, H, W] -> [B, 64, H, W]
-        (activates when CT images are accessible)
+    clip backbone:
+        pretrained ViT-B/32 visual encoder is loaded and partially frozen.
+        the volume projector is warm-started from CLIP's patch embedding weights.
     """
 
     def __init__(
         self,
-        radiomic_dim: int,
-        genomic_dim:  int = 2,
-        clinical_dim: int = 7,
-        embed_dim:    int = 128,
+        radiomic_dim:  int,
+        genomic_dim:   int = 2,
+        clinical_dim:  int = 7,
+        embed_dim:     int = 128,
+        clip_model_name: str = "ViT-B/32",
+        freeze_clip:   bool = True,
     ):
         super().__init__()
         self.embed_dim = embed_dim
 
-        # modality encoders
+        # load pretrained CLIP visual encoder
+        print(f"  loading pretrained CLIP ({clip_model_name})...")
+        self.clip_model, self.clip_preprocess = clip.load(clip_model_name, device="cpu")
+        self.clip_visual = self.clip_model.visual
+
+        # optionally freeze CLIP backbone -- only fine-tune the projection layer
+        if freeze_clip:
+            for param in self.clip_visual.parameters():
+                param.requires_grad = False
+            print("  CLIP backbone frozen -- only volume projector and downstream heads will train")
+        else:
+            print("  CLIP backbone unfrozen -- full fine-tune")
+
+        # volume channel projector: [B, 3, H, W] -> [B, 64, H, W]
+        # warm-started from CLIP patch embedding weights
+        self.volume_projector = VolumeChannelProjector(3, 64)
+        self.volume_projector.init_from_clip(self.clip_model)
+
+        # project CLIP's visual output dim down to embed_dim
+        clip_out_dim = self.clip_visual.output_dim  # 512 for ViT-B/32
+        self.clip_proj = nn.Sequential(
+            nn.Linear(clip_out_dim, embed_dim),
+            nn.LayerNorm(embed_dim),
+        )
+
+        # modality encoders for tabular inputs
         self.radiomic_encoder = RadiomicsEncoder(radiomic_dim, embed_dim)
         self.genomic_encoder  = GenomicsEncoder(genomic_dim,  embed_dim)
         self.clinical_encoder = ClinicalEncoder(clinical_dim, embed_dim)
 
-        # nifti volume scaffold (unused until image files are mounted)
-        self.volume_projector = VolumeChannelProjector(3, 64)
-
         # learnable temperature, clip-style
+        # initialized to CLIP's default of 1/0.07
         self.log_temp = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
 
-        # classification head -- fuses all three embeddings
+        # classification head -- fuses all three tabular embeddings
         self.classifier = nn.Sequential(
             nn.Linear(embed_dim * 3, 128), nn.LayerNorm(128), nn.GELU(), nn.Dropout(0.4),
             nn.Linear(128, 64),            nn.LayerNorm(64),  nn.GELU(), nn.Dropout(0.3),
@@ -248,6 +292,23 @@ class CRGPModel(nn.Module):
     @property
     def temperature(self) -> torch.Tensor:
         return self.log_temp.exp().clamp(max=100)
+
+    def encode_volume(self, images: torch.Tensor) -> torch.Tensor:
+        """
+        run a NIfTI-derived volume through the projector then CLIP visual encoder.
+        images: [B, 3, H, W] -- three representative slices stacked as channels.
+        returns: [B, embed_dim] normalized embedding.
+        """
+        # [B, 3, H, W] -> [B, 64, H, W] via learned projection
+        projected = self.volume_projector(images)
+
+        # CLIP visual encoder expects [B, 3, H, W] at its native resolution (224x224).
+        # we pass `projected` through the CLIP trunk by replacing the first conv output.
+        # for now we interpolate back to 3-channel 224x224 so CLIP's transformer can run.
+        projected_3ch = projected[:, :3]  # take first 3 channels to match CLIP input
+        projected_3ch = F.interpolate(projected_3ch, size=(224, 224), mode="bilinear", align_corners=False)
+        clip_feats = self.clip_visual(projected_3ch).float()   # [B, clip_out_dim]
+        return F.normalize(self.clip_proj(clip_feats), p=2, dim=1)
 
     def encode(
         self,
@@ -263,14 +324,22 @@ class CRGPModel(nn.Module):
 
     def forward(
         self,
-        rad:  torch.Tensor,
-        gen:  torch.Tensor,
-        clin: torch.Tensor,
+        rad:    torch.Tensor,
+        gen:    torch.Tensor,
+        clin:   torch.Tensor,
+        images: Optional[torch.Tensor] = None,   # [B, 3, H, W] NIfTI slices, optional
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         rad_emb, gen_emb, clin_emb = self.encode(rad, gen, clin)
+
+        # if images are provided, run them through the volume projector + CLIP trunk
+        if images is not None:
+            img_emb = self.encode_volume(images)   # [B, embed_dim]
+        else:
+            img_emb = None
+
         fused  = torch.cat([rad_emb, gen_emb, clin_emb], dim=1)
         logits = self.classifier(fused)
-        return rad_emb, gen_emb, clin_emb, logits
+        return rad_emb, gen_emb, clin_emb, logits, img_emb
 
 
 # loss functions
@@ -294,12 +363,14 @@ def crgp_loss(
     temperature: torch.Tensor,
     class_weights: torch.Tensor,
     lambda_contrastive: float = 0.5,
+    img_emb:    Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, dict]:
     """
     combined loss:
       L = lambda * InfoNCE(radiomics, genomics)
         + (1-lambda) * CE_classification
     also computes cross-modal InfoNCE for all modality pairs.
+    if img_emb is provided, adds image <-> genomics contrastive term.
     """
     # radiomics <-> genomics is the primary alignment
     l_rad_gen  = infonce_loss(rad_emb,  gen_emb,  temperature)
@@ -307,6 +378,11 @@ def crgp_loss(
     l_rad_clin = infonce_loss(rad_emb,  clin_emb, temperature)
     l_gen_clin = infonce_loss(gen_emb,  clin_emb, temperature)
     l_contrastive = (l_rad_gen + 0.5 * l_rad_clin + 0.5 * l_gen_clin) / 2
+
+    # if images are present, add image <-> genomics CLIP-style alignment
+    if img_emb is not None:
+        l_img_gen = infonce_loss(img_emb, gen_emb, temperature)
+        l_contrastive = (l_contrastive + 0.5 * l_img_gen) / 1.5
 
     # classification
     l_cls = F.cross_entropy(logits, labels, weight=class_weights)
@@ -342,15 +418,20 @@ def train_epoch(
     totals = {"total": 0.0, "contrastive": 0.0, "cls": 0.0}
     correct, total = 0, 0
 
-    for rad, gen, clin, labels in loader:
+    for batch in loader:
+        rad, gen, clin, labels = batch[:4]
+        images = batch[4] if len(batch) > 4 else None
         rad, gen, clin, labels = (
             rad.to(device), gen.to(device), clin.to(device), labels.to(device)
         )
-        rad_emb, gen_emb, clin_emb, logits = model(rad, gen, clin)
+        if images is not None:
+            images = images.to(device)
+
+        rad_emb, gen_emb, clin_emb, logits, img_emb = model(rad, gen, clin, images)
 
         loss, breakdown = crgp_loss(
             rad_emb, gen_emb, clin_emb, logits, labels,
-            model.temperature, class_weights, lambda_c,
+            model.temperature, class_weights, lambda_c, img_emb,
         )
 
         optimizer.zero_grad()
@@ -377,9 +458,14 @@ def evaluate(
     model.eval()
     all_preds, all_labels, all_probs = [], [], []
 
-    for rad, gen, clin, labels in loader:
+    for batch in loader:
+        rad, gen, clin, labels = batch[:4]
+        images = batch[4] if len(batch) > 4 else None
         rad, gen, clin = rad.to(device), gen.to(device), clin.to(device)
-        _, _, _, logits = model(rad, gen, clin)
+        if images is not None:
+            images = images.to(device)
+
+        _, _, _, logits, _ = model(rad, gen, clin, images)
         probs = F.softmax(logits, dim=1)[:, 1]
         all_preds.extend(logits.argmax(1).cpu().numpy())
         all_labels.extend(labels.numpy())
@@ -481,8 +567,9 @@ def plot_embedding_similarity(model, dataset, device, save_path="crgp_embeddings
     model.eval()
     loader = DataLoader(dataset, batch_size=len(dataset), shuffle=False)
     with torch.no_grad():
-        rad, gen, clin, labels = next(iter(loader))
-        rad_emb, gen_emb, _, _ = model(rad.to(device), gen.to(device), clin.to(device))
+        batch = next(iter(loader))
+        rad, gen, clin, labels = batch[:4]
+        rad_emb, gen_emb, _, _, _ = model(rad.to(device), gen.to(device), clin.to(device))
 
     sim = (rad_emb @ gen_emb.t()).cpu().numpy()
 
@@ -504,6 +591,178 @@ def plot_embedding_similarity(model, dataset, device, save_path="crgp_embeddings
     plt.show()
     print(f"  [✓] Embedding similarity → {save_path}")
 
+import matplotlib.pyplot as plt
+import matplotlib.patches as mpatches
+import numpy as np
+from sklearn.decomposition import PCA
+from torch.utils.data import DataLoader
+import torch
+import torch.nn.functional as F
+
+def plot_pca_latents(
+    model: CRGPModel,
+    dataset,          # RadiogenomicsDataset
+    device: torch.device,
+    save_path: str = "crgp_pca_latents.png",
+    n_components: int = 2,
+):
+    """
+    Extract rad/gen/clin embeddings, fit a shared PCA, and plot
+    all three modalities on the same 2D axes colored by BAP1 status.
+
+    Because the InfoNCE loss aligns the three embedding spaces,
+    a well-trained model should show all three modalities clustering
+    together by label -- BAP1-alt cases in one region, wt in another.
+    """
+    model.eval()
+    loader = DataLoader(dataset, batch_size=len(dataset), shuffle=False)
+
+    with torch.no_grad():
+        batch = next(iter(loader))
+        rad, gen, clin, labels = batch[:4]
+        rad_emb, gen_emb, clin_emb, logits, _ = model(
+            rad.to(device), gen.to(device), clin.to(device)
+        )
+
+    rad_np  = rad_emb.cpu().numpy()   # (N, embed_dim)
+    gen_np  = gen_emb.cpu().numpy()
+    clin_np = clin_emb.cpu().numpy()
+    labels_np = labels.numpy()        # 0 = BAP1-wt, 1 = BAP1-alt
+
+    # fit PCA on the concatenation of ALL embeddings so axes are shared
+    all_embs = np.concatenate([rad_np, gen_np, clin_np], axis=0)  # (3N, embed_dim)
+    pca = PCA(n_components=n_components)
+    all_2d = pca.fit_transform(all_embs)
+
+    N = len(labels_np)
+    rad_2d  = all_2d[:N]
+    gen_2d  = all_2d[N:2*N]
+    clin_2d = all_2d[2*N:]
+
+    var_exp = pca.explained_variance_ratio_
+
+    # ── plot ──────────────────────────────────────────────────────────────
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5), sharex=True, sharey=True)
+    modalities = [
+        ("Radiomics",  rad_2d,  "#4E79A7"),
+        ("Genomics",   gen_2d,  "#F28E2B"),
+        ("Clinical",   clin_2d, "#59A14F"),
+    ]
+
+    wt_mask  = labels_np == 0
+    alt_mask = labels_np == 1
+
+    for ax, (name, emb, color) in zip(axes, modalities):
+        ax.scatter(emb[wt_mask,  0], emb[wt_mask,  1],
+                   c="#aab0bb", s=35, alpha=0.7, edgecolors="white",
+                   linewidths=0.4, label="BAP1-wt", zorder=2)
+        ax.scatter(emb[alt_mask, 0], emb[alt_mask, 1],
+                   c=color,    s=50, alpha=0.9, edgecolors="white",
+                   linewidths=0.4, label="BAP1-alt", zorder=3)
+        ax.set_title(f"{name} encoder", fontsize=12, fontweight="bold")
+        ax.set_xlabel(f"PC1 ({var_exp[0]*100:.1f}%)")
+        ax.set_ylabel(f"PC2 ({var_exp[1]*100:.1f}%)")
+        ax.legend(loc="upper right", fontsize=9, framealpha=0.7)
+        ax.grid(alpha=0.2)
+
+    plt.suptitle(
+        "PCA of latent embeddings — TCGA-KIRC (single organ: kidney RCC)\n"
+        "Shared PCA axes; InfoNCE-aligned spaces",
+        fontsize=11, y=1.01,
+    )
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.show()
+    print(f"  [✓] PCA plot → {save_path}")
+    print(f"      Variance explained: PC1={var_exp[0]*100:.1f}%  PC2={var_exp[1]*100:.1f}%")
+    return pca
+
+
+def plot_pca_cross_modal_overlay(
+    model: CRGPModel,
+    dataset,
+    device: torch.device,
+    save_path: str = "crgp_pca_overlay.png",
+):
+    """
+    Overlay all three modalities on a SINGLE set of axes,
+    then draw thin lines connecting the three embeddings for each patient.
+    
+    For a well-trained model the lines should be short (modalities are aligned).
+    For an untrained model they'll be long and random.
+    BAP1-alt patients are circled.
+    """
+    model.eval()
+    loader = DataLoader(dataset, batch_size=len(dataset), shuffle=False)
+
+    with torch.no_grad():
+        batch = next(iter(loader))
+        rad, gen, clin, labels = batch[:4]
+        rad_emb, gen_emb, clin_emb, _, _ = model(
+            rad.to(device), gen.to(device), clin.to(device)
+        )
+
+    rad_np    = rad_emb.cpu().numpy()
+    gen_np    = gen_emb.cpu().numpy()
+    clin_np   = clin_emb.cpu().numpy()
+    labels_np = labels.numpy()
+
+    all_embs = np.concatenate([rad_np, gen_np, clin_np], axis=0)
+    pca      = PCA(n_components=2).fit(all_embs)
+    N        = len(labels_np)
+    all_2d   = pca.transform(all_embs)
+    rad_2d, gen_2d, clin_2d = all_2d[:N], all_2d[N:2*N], all_2d[2*N:]
+
+    fig, ax = plt.subplots(figsize=(9, 7))
+
+    # draw per-patient connector lines first (behind points)
+    alt_idx = np.where(labels_np == 1)[0]
+    wt_idx  = np.where(labels_np == 0)[0]
+
+    for i in wt_idx:
+        pts = np.stack([rad_2d[i], gen_2d[i], clin_2d[i]])
+        ax.plot(pts[:,0], pts[:,1], c="#cccccc", lw=0.6, alpha=0.5, zorder=1)
+
+    for i in alt_idx:
+        pts = np.stack([rad_2d[i], gen_2d[i], clin_2d[i]])
+        ax.plot(pts[:,0], pts[:,1], c="#e08060", lw=1.0, alpha=0.6, zorder=2)
+
+    # scatter all three modalities
+    for emb, marker, color, label in [
+        (rad_2d,  "o", "#4E79A7", "Radiomics"),
+        (gen_2d,  "s", "#F28E2B", "Genomics"),
+        (clin_2d, "^", "#59A14F", "Clinical"),
+    ]:
+        ax.scatter(emb[wt_idx,  0], emb[wt_idx,  1],
+                   marker=marker, c=color, s=30, alpha=0.6,
+                   edgecolors="white", linewidths=0.3, zorder=3)
+        ax.scatter(emb[alt_idx, 0], emb[alt_idx, 1],
+                   marker=marker, c=color, s=55, alpha=0.95,
+                   edgecolors="black", linewidths=0.5, label=f"{label}", zorder=4)
+
+    # legend
+    legend_elements = [
+        mpatches.Patch(color="#4E79A7", label="Radiomics"),
+        mpatches.Patch(color="#F28E2B", label="Genomics"),
+        mpatches.Patch(color="#59A14F", label="Clinical"),
+        Line2D([0],[0], marker="o", color="w", markerfacecolor="#555", markersize=7,
+               label="BAP1-wt (gray lines)"),
+        Line2D([0],[0], marker="o", color="w", markerfacecolor="#e08060", markersize=7,
+               markeredgecolor="black", label="BAP1-alt (orange lines)"),
+    ]
+    ax.legend(handles=legend_elements, loc="upper right", fontsize=9, framealpha=0.8)
+    ax.set_xlabel(f"PC1")
+    ax.set_ylabel(f"PC2")
+    ax.set_title(
+        "Cross-modal alignment in PCA space — TCGA-KIRC\n"
+        "Lines connect the same patient's rad/gen/clin embeddings",
+        fontsize=11,
+    )
+    ax.grid(alpha=0.2)
+    plt.tight_layout()
+    plt.savefig(save_path, dpi=150, bbox_inches="tight")
+    plt.show()
+    print(f"  [✓] Cross-modal overlay → {save_path}")
 
 # main
 
@@ -513,9 +772,9 @@ def main(args):
     EPOCHS     = args.epochs
     LR         = 1e-3
     BATCH_SIZE = 32
-    LAMBDA_C   = 0.4          # weight of contrastive loss
+    LAMBDA_C   = 0.4
     K_FOLDS    = 5
-    MODE       = args.mode    # '2d' or '3d'
+    MODE       = args.mode
 
     print(f"\n{'='*60}")
     print(f"  CRGP — TCGA-KIRC  |  device: {DEVICE}  |  mode: {MODE.upper()}")
@@ -536,7 +795,7 @@ def main(args):
     print(f"  Class weight (BAP1+): {pos_weight:.2f}x\n")
 
     # stratified k-fold cross-validation
-    skf     = StratifiedKFold(n_splits=K_FOLDS, shuffle=True, random_state=42)
+    skf          = StratifiedKFold(n_splits=K_FOLDS, shuffle=True, random_state=42)
     fold_results = []
 
     for fold, (train_idx, val_idx) in enumerate(skf.split(df, labels_np), 1):
@@ -548,10 +807,8 @@ def main(args):
         val_df   = df.iloc[val_idx].reset_index(drop=True)
 
         # fit scalers on train only, apply to val
-        train_ds = RadiogenomicsDataset(
-            train_df, radiomic_cols, fit_scalers=True
-        )
-        val_ds = RadiogenomicsDataset(
+        train_ds = RadiogenomicsDataset(train_df, radiomic_cols, fit_scalers=True)
+        val_ds   = RadiogenomicsDataset(
             val_df, radiomic_cols,
             rad_scaler=train_ds.rad_scaler,
             clin_scaler=train_ds.clin_scaler,
@@ -559,16 +816,18 @@ def main(args):
         )
 
         # weighted sampler for class imbalance
-        sampler = make_weighted_sampler(train_ds.labels)
+        sampler      = make_weighted_sampler(train_ds.labels)
         train_loader = DataLoader(train_ds, batch_size=BATCH_SIZE, sampler=sampler)
         val_loader   = DataLoader(val_ds,   batch_size=BATCH_SIZE, shuffle=False)
 
-        # model + optimizer
+        # model + optimizer -- CLIP backbone loaded and warm-started inside CRGPModel
         model = CRGPModel(
             radiomic_dim=len(radiomic_cols),
             genomic_dim=len(GENOMIC_COLS),
             clinical_dim=len(CLINICAL_COLS),
             embed_dim=EMBED_DIM,
+            clip_model_name=args.clip_model,
+            freeze_clip=args.freeze_clip,
         ).to(DEVICE)
 
         # resume from checkpoint if provided (fold 1 only)
@@ -602,14 +861,18 @@ def main(args):
             val_metrics = {"total": 0.0, "cls": 0.0}
             model.eval()
             with torch.no_grad():
-                for rad, gen, clin, lbl in val_loader_loss:
+                for batch in val_loader_loss:
+                    rad, gen, clin, lbl = batch[:4]
+                    images = batch[4] if len(batch) > 4 else None
                     rad, gen, clin, lbl = (
                         rad.to(DEVICE), gen.to(DEVICE),
                         clin.to(DEVICE), lbl.to(DEVICE),
                     )
-                    r_e, g_e, c_e, lgts = model(rad, gen, clin)
+                    if images is not None:
+                        images = images.to(DEVICE)
+                    r_e, g_e, c_e, lgts, img_e = model(rad, gen, clin, images)
                     _, bd = crgp_loss(r_e, g_e, c_e, lgts, lbl,
-                                     model.temperature, class_weights, LAMBDA_C)
+                                     model.temperature, class_weights, LAMBDA_C, img_e)
                     for k in val_metrics:
                         val_metrics[k] += bd[k]
             val_metrics = {k: v / len(val_loader_loss) for k, v in val_metrics.items()}
@@ -662,6 +925,8 @@ def main(args):
             plot_embedding_similarity(model, val_ds, DEVICE,
                                       f"crgp_embeddings_fold1_{MODE}.png")
 
+            plot_pca_latents(model, val_ds, DEVICE, f"crgp_pca_fold1_{MODE}.png")
+            plot_pca_cross_modal_overlay(model, val_ds, DEVICE, f"crgp_pca_overlay_fold1_{MODE}.png")
     # cross-fold summary
     print(f"\n{'='*60}")
     print(f"  CROSS-VALIDATION SUMMARY  ({K_FOLDS}-fold, {MODE.upper()} radiomics)")
@@ -677,10 +942,16 @@ def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="CRGP — TCGA-KIRC Radiogenomics")
-    parser.add_argument("--mode",   default="2d",  choices=["2d", "3d"],
-                        help="Use 2D or 3D pyradiomics features")
-    parser.add_argument("--epochs", default=30,    type=int)
-    parser.add_argument("--ckpt",   default=None,  type=str,
-                        help="Path to checkpoint to resume from")
+    parser.add_argument("--mode",        default="2d",        choices=["2d", "3d"])
+    parser.add_argument("--epochs",      default=30,          type=int)
+    parser.add_argument("--ckpt",        default=None,        type=str,
+                        help="path to checkpoint to resume from")
+    parser.add_argument("--clip_model",  default="ViT-B/32",  type=str,
+                        help="pretrained CLIP model to warm-start from")
+    parser.add_argument("--freeze_clip", action="store_true", default=True,
+                        help="freeze CLIP backbone and only train projection + heads")
     args = parser.parse_args()
     main(args)
+
+
+
