@@ -1,7 +1,5 @@
-# Independent CT and DNA sequence encoders
-# To encoder DNA Sequences, using the DNABert architecture
-
 import os
+import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
@@ -12,290 +10,295 @@ from torch.utils.data import Dataset, DataLoader
 from torchvision import transforms
 from PIL import Image
 from sklearn.metrics import classification_report, confusion_matrix
-import numpy as np
+
+
+# ── Datasets ──────────────────────────────────────────────────────────────────
 
 class CTDataset(Dataset):
+    LABEL_MAP = {"NSCLC": 0, "SCLC": 1}
+
     def __init__(self, csv_file, img_dir, transform=None):
         self.annotations = pd.read_csv(csv_file)
         self.img_dir = img_dir
         self.transform = transform
-        self.label_map = {
-            "NSCLC": 0,
-            "SCLC": 1
-        }
 
     def __len__(self):
         return len(self.annotations)
 
     def __getitem__(self, index):
         img_name = self.annotations.iloc[index, 0]
-        label_str = self.annotations.iloc[index, 3]
+        label    = torch.tensor(self.LABEL_MAP[self.annotations.iloc[index, 3]], dtype=torch.long)
+        image    = Image.open(os.path.join(self.img_dir, img_name)).convert("L")
+        return self.transform(image) if self.transform else image, label
 
-        image = Image.open(os.path.join(self.img_dir, img_name)).convert("L")
-        label = torch.tensor(self.label_map[label_str], dtype=torch.long)
 
-        if self.transform:
-            image = self.transform(image)
-        return image, label
+# ── Encoders ──────────────────────────────────────────────────────────────────
 
 class CTEncoder(nn.Module):
+    """CNN encoder for greyscale CT images → L2-normalised embedding."""
     def __init__(self, embed_dim=128):
         super().__init__()
-        self.image_encoder = nn.Sequential(
+        self.net = nn.Sequential(
             nn.Conv2d(1, 16, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
             nn.Conv2d(16, 32, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
             nn.Conv2d(32, 64, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-            nn.AdaptiveAvgPool2d((1, 1)),
-            nn.Flatten(),
-            nn.Linear(64, embed_dim)
+            nn.AdaptiveAvgPool2d((1, 1)), nn.Flatten(),
+            nn.Linear(64, embed_dim),
         )
 
-    def forward(self, images):
-        img_emb = F.normalize(self.image_encoder(images), p=2, dim=1)
-        return img_emb
+    def forward(self, x):
+        return F.normalize(self.net(x), p=2, dim=1)
 
-class DNAEncoder(nn.Module):
+
+class DNASequenceEncoder(nn.Module):
+    """Conv1D encoder for raw nucleotide sequences (one-hot, 4 channels)."""
     def __init__(self, embed_dim=128, seq_length=512):
         super().__init__()
         self.seq_length = seq_length
-        
-        self.dna_model = nn.Sequential(
-            nn.Conv1d(4, 64, kernel_size=7, padding=3),
-            nn.ReLU(),
-            nn.MaxPool1d(2),
-            nn.Conv1d(64, 128, kernel_size=5, padding=2),
-            nn.ReLU(),
-            nn.MaxPool1d(2),
-            nn.Conv1d(128, 256, kernel_size=3, padding=1),
-            nn.ReLU(),
-            nn.AdaptiveAvgPool1d(1),
-            nn.Flatten()
+        self.net = nn.Sequential(
+            nn.Conv1d(4, 64,  kernel_size=7, padding=3), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(64, 128, kernel_size=5, padding=2), nn.ReLU(), nn.MaxPool1d(2),
+            nn.Conv1d(128, 256, kernel_size=3, padding=1), nn.ReLU(),
+            nn.AdaptiveAvgPool1d(1), nn.Flatten(),
         )
-        self.projection = nn.Linear(256, embed_dim)
-        
+        self.proj = nn.Linear(256, embed_dim)
+
     def one_hot_encode(self, sequences):
         mapping = {'A': 0, 'C': 1, 'G': 2, 'T': 3}
-        batch_size = len(sequences)
-        
-        encoded = torch.zeros(batch_size, 4, self.seq_length)
+        enc = torch.zeros(len(sequences), 4, self.seq_length)
         for i, seq in enumerate(sequences):
-            for j, nucleotide in enumerate(seq[:self.seq_length].upper()):
-                if nucleotide in mapping:
-                    encoded[i, mapping[nucleotide], j] = 1
-        return encoded
-    
-    def forward(self, sequences):
-        if isinstance(sequences, list):
-            sequences = self.one_hot_encode(sequences)
-        
-        sequences = sequences.to(next(self.parameters()).device)
-        
-        dna_features = self.dna_model(sequences)
-        dna_emb = F.normalize(self.projection(dna_features), p=2, dim=1)
-        
-        return dna_emb
+            for j, nt in enumerate(seq[:self.seq_length].upper()):
+                if nt in mapping:
+                    enc[i, mapping[nt], j] = 1.0
+        return enc
 
-class MultimodalCTDNAModel(nn.Module):
-    def __init__(self, embed_dim=128, seq_length=512):
+    def forward(self, x):
+        if isinstance(x, list):
+            x = self.one_hot_encode(x)
+        x = x.to(next(self.parameters()).device)
+        return F.normalize(self.proj(self.net(x)), p=2, dim=1)
+
+
+class MutationEncoder(nn.Module):
+    """
+    Transformer encoder for per-patient somatic mutation profiles.
+
+    Input: float tensor of shape (B, G) where G = number of genes.
+           Values in [0, 1] — binary (0/1) or continuous (e.g. VAF, copy number).
+    Each gene is treated as a token: its identity is embedded via a learnable
+    gene embedding, then summed with a projected scalar mutation value.
+    A small transformer captures gene–gene co-occurrence patterns before
+    mean-pooling to a fixed embedding.
+    """
+    def __init__(self, num_genes: int, embed_dim: int = 128,
+                 nhead: int = 4, num_layers: int = 2, dropout: float = 0.1):
         super().__init__()
-        self.ct_encoder = CTEncoder(embed_dim=embed_dim)
-        self.dna_encoder = DNAEncoder(embed_dim=embed_dim, seq_length=seq_length)
+        self.gene_embed   = nn.Embedding(num_genes, embed_dim)           # gene identity
+        self.value_proj   = nn.Linear(1, embed_dim)                      # scalar mutation → embed_dim
+        self.layer_norm   = nn.LayerNorm(embed_dim)
+        encoder_layer     = nn.TransformerEncoderLayer(
+            d_model=embed_dim, nhead=nhead, dim_feedforward=embed_dim * 4,
+            dropout=dropout, batch_first=True,
+        )
+        self.transformer  = nn.TransformerEncoder(encoder_layer, num_layers=num_layers)
+        self.proj         = nn.Linear(embed_dim, embed_dim)
+
+        # fixed gene index buffer: [0, 1, ..., G-1]
+        self.register_buffer("gene_ids", torch.arange(num_genes))
+
+    def forward(self, mutation_matrix: torch.Tensor) -> torch.Tensor:
+        """
+        Args:
+            mutation_matrix: (B, G) float tensor, values in [0, 1]
+        Returns:
+            (B, embed_dim) L2-normalised embedding
+        """
+        B, G = mutation_matrix.shape
+        gene_ids = self.gene_ids.unsqueeze(0).expand(B, -1)              # (B, G)
+
+        gene_tok  = self.gene_embed(gene_ids)                            # (B, G, D)
+        val_tok   = self.value_proj(mutation_matrix.unsqueeze(-1))       # (B, G, D)
+        tokens    = self.layer_norm(gene_tok + val_tok)                  # (B, G, D)
+
+        # mask out genes with no mutation signal to avoid noise dominating
+        pad_mask  = (mutation_matrix == 0)                               # (B, G) bool
+
+        out       = self.transformer(tokens, src_key_padding_mask=pad_mask)
+        pooled    = out.mean(dim=1)                                      # (B, D)
+        return F.normalize(self.proj(pooled), p=2, dim=1)
+
+
+# ── Genomic fusion ─────────────────────────────────────────────────────────────
+
+class GenomicFusion(nn.Module):
+    """
+    Fuses DNASequenceEncoder and MutationEncoder embeddings.
+
+    Both branches are independently L2-normalised in their encoders.
+    Here we learn a weighted combination via cross-attention then project
+    to the shared CLIP embedding space.
+
+    If only one modality is available at inference, pass the other as None
+    and the module falls back to the single available embedding.
+    """
+    def __init__(self, embed_dim: int = 128, nhead: int = 4):
+        super().__init__()
+        self.cross_attn = nn.MultiheadAttention(embed_dim, nhead, batch_first=True)
+        self.proj = nn.Sequential(
+            nn.Linear(embed_dim * 2, embed_dim),
+            nn.ReLU(),
+            nn.Linear(embed_dim, embed_dim),
+        )
+
+    def forward(self, seq_emb=None, mut_emb=None):
+        if seq_emb is None and mut_emb is None:
+            raise ValueError("At least one genomic modality must be provided.")
+        if seq_emb is None:
+            return F.normalize(mut_emb, p=2, dim=1)
+        if mut_emb is None:
+            return F.normalize(seq_emb, p=2, dim=1)
+
+        # cross-attend: seq queries mutation context, then concat
+        q   = seq_emb.unsqueeze(1)                                       # (B, 1, D)
+        kv  = mut_emb.unsqueeze(1)                                       # (B, 1, D)
+        attn_out, _ = self.cross_attn(q, kv, kv)                        # (B, 1, D)
+        fused = torch.cat([seq_emb, attn_out.squeeze(1)], dim=1)        # (B, 2D)
+        return F.normalize(self.proj(fused), p=2, dim=1)
+
+
+# ── Full multimodal model ──────────────────────────────────────────────────────
+
+class RadiogenomicCLIP(nn.Module):
+    """
+    CLIP-style model aligning CT imaging with genomic data (sequence + mutations).
+    All three encoders produce embeddings in the same L2-normalised space.
+    Training uses InfoNCE loss between CT and genomic embeddings.
+    """
+    def __init__(self, num_genes: int, embed_dim: int = 128, seq_length: int = 512):
+        super().__init__()
+        self.ct_encoder      = CTEncoder(embed_dim)
+        self.dna_encoder     = DNASequenceEncoder(embed_dim, seq_length)
+        self.mut_encoder     = MutationEncoder(num_genes, embed_dim)
+        self.genomic_fusion  = GenomicFusion(embed_dim)
         self.label_embedding = nn.Embedding(2, embed_dim)
-        
-    def forward(self, images=None, dna_sequences=None, labels=None):
-        embeddings = []
-        
-        if images is not None:
-            ct_emb = self.ct_encoder(images)
-            embeddings.append(ct_emb)
-        
-        if dna_sequences is not None:
-            dna_emb = self.dna_encoder(dna_sequences)
-            embeddings.append(dna_emb)
-        
-        if labels is not None:
-            lbl_emb = F.normalize(self.label_embedding(labels), p=2, dim=1)
-            return embeddings, lbl_emb
-        
-        return embeddings
+        self.logit_scale     = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
+
+    def encode_ct(self, images):
+        return self.ct_encoder(images)
+
+    def encode_genomic(self, dna_sequences=None, mutation_matrix=None):
+        seq_emb = self.dna_encoder(dna_sequences)   if dna_sequences   is not None else None
+        mut_emb = self.mut_encoder(mutation_matrix) if mutation_matrix is not None else None
+        return self.genomic_fusion(seq_emb, mut_emb)
+
+    def forward(self, images=None, dna_sequences=None, mutation_matrix=None):
+        ct_emb  = self.encode_ct(images)                                 if images          is not None else None
+        gen_emb = self.encode_genomic(dna_sequences, mutation_matrix)   if (dna_sequences is not None or mutation_matrix is not None) else None
+        return ct_emb, gen_emb
+
+    def info_nce_loss(self, ct_emb, gen_emb):
+        """Symmetric InfoNCE (CLIP) loss over a paired batch."""
+        scale  = self.logit_scale.exp().clamp(max=100)
+        logits = scale * ct_emb @ gen_emb.t()                           # (B, B)
+        labels = torch.arange(logits.size(0), device=logits.device)
+        return (F.cross_entropy(logits, labels) + F.cross_entropy(logits.t(), labels)) / 2
+
+
+# ── Training helpers ───────────────────────────────────────────────────────────
+
+def _class_logits(encoder_out, label_emb, scale=10.0):
+    cls = F.normalize(label_emb(torch.tensor([0, 1], device=encoder_out.device)), p=2, dim=1)
+    return encoder_out @ cls.t() * scale
+
 
 def train_ct_only(model, train_loader, device, epochs=10):
-    optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
+    optimizer    = torch.optim.Adam(model.parameters(), lr=1e-3)
     class_weights = torch.tensor([1.0, 3.7], device=device)
-    
+
     for epoch in range(1, epochs + 1):
         model.train()
-        total_loss = 0
-        correct = 0
-        total = 0
-        
+        total_loss, correct, total = 0, 0, 0
         for imgs, lbls in train_loader:
             imgs, lbls = imgs.to(device), lbls.to(device)
-            
-            class_embeddings = F.normalize(
-                model.label_embedding(torch.tensor([0, 1]).to(device)),
-                p=2,
-                dim=1
-            )
-            
-            ct_emb = model.ct_encoder(imgs)
-            
-            logits = ct_emb @ class_embeddings.t() * 10.0
-            
-            loss = F.cross_entropy(logits, lbls, weight=class_weights)
-            
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            
+            logits = _class_logits(model.ct_encoder(imgs), model.label_embedding)
+            loss   = F.cross_entropy(logits, lbls, weight=class_weights)
+            optimizer.zero_grad(); loss.backward(); optimizer.step()
             total_loss += loss.item()
-            preds = torch.argmax(logits, dim=1)
-            correct += (preds == lbls).sum().item()
-            total += lbls.size(0)
-        
-        avg_loss = total_loss / len(train_loader)
-        accuracy = 100 * correct / total
-        print(f"Epoch {epoch} | Loss: {avg_loss:.4f} | Train Acc: {accuracy:.2f}%")
+            correct    += (logits.argmax(1) == lbls).sum().item()
+            total      += lbls.size(0)
+        print(f"Epoch {epoch} | Loss: {total_loss/len(train_loader):.4f} | "
+              f"Acc: {100*correct/total:.2f}%")
 
-def generate_synthetic_dna(batch_size, seq_length=512):
-    nucleotides = ['A', 'C', 'G', 'T']
-    sequences = []
-    for _ in range(batch_size):
-        seq = ''.join(np.random.choice(nucleotides, seq_length))
-        sequences.append(seq)
-    return sequences
 
-def train_dna(model, device, epochs=5, batch_size=64, num_batches=20):
-    optimizer = torch.optim.Adam(model.dna_encoder.parameters(), lr=1e-3)
-    
-    print("\n" + "="*50)
-    print("TRAINING DNA ENCODER (with synthetic data)")
-    print("="*50)
-    
+def train_radiogenomic_clip(model, ct_loader, device, num_genes,
+                             epochs=10, batch_size=32):
+    """Train the full CLIP model with synthetic paired (CT, genomic) data."""
+    optimizer = torch.optim.Adam(model.parameters(), lr=1e-4)
+
     for epoch in range(1, epochs + 1):
         model.train()
         total_loss = 0
-        correct = 0
-        total = 0
-        
-        for batch_idx in range(num_batches):
-            dna_seqs = generate_synthetic_dna(batch_size)
-            lbls = torch.randint(0, 2, (batch_size,)).to(device)
-            
-            class_embeddings = F.normalize(
-                model.label_embedding(torch.tensor([0, 1]).to(device)),
-                p=2,
-                dim=1
-            )
-            
-            dna_emb = model.dna_encoder(dna_seqs)
-            
-            logits = dna_emb @ class_embeddings.t() * 10.0
-            
-            loss = F.cross_entropy(logits, lbls)
-            
-            optimizer.zero_grad()
-            loss.backward()
-            optimizer.step()
-            
+        for imgs, _ in ct_loader:
+            imgs = imgs.to(device)
+            B    = imgs.size(0)
+            mut  = torch.rand(B, num_genes, device=device)              # synthetic mutations in [0,1]
+
+            ct_emb, gen_emb = model(images=imgs, mutation_matrix=mut)
+            loss = model.info_nce_loss(ct_emb, gen_emb)
+            optimizer.zero_grad(); loss.backward(); optimizer.step()
             total_loss += loss.item()
-            preds = torch.argmax(logits, dim=1)
-            correct += (preds == lbls).sum().item()
-            total += lbls.size(0)
-        
-        avg_loss = total_loss / num_batches
-        accuracy = 100 * correct / total
-        print(f"Epoch {epoch} | Loss: {avg_loss:.4f} | Train Acc: {accuracy:.2f}%")
+        print(f"Epoch {epoch} | CLIP Loss: {total_loss/len(ct_loader):.4f}")
+
+
+def generate_synthetic_dna(batch_size, seq_length=512):
+    return [''.join(np.random.choice(list('ACGT'), seq_length)) for _ in range(batch_size)]
+
 
 def validate(loader, model, device):
     model.eval()
     all_preds, all_labels = [], []
-    
     with torch.no_grad():
-        class_embeddings = F.normalize(
-            model.label_embedding(torch.tensor([0, 1]).to(device)),
-            p=2,
-            dim=1
-        )
-        
         for images, labels in loader:
-            images = images.to(device)
-            ct_emb = model.ct_encoder(images)
-            
-            logits = ct_emb @ class_embeddings.t() * 10.0
-            preds = torch.argmax(logits, dim=1)
-            all_preds.extend(preds.cpu().numpy())
+            logits = _class_logits(model.ct_encoder(images.to(device)), model.label_embedding)
+            all_preds.extend(logits.argmax(1).cpu().numpy())
             all_labels.extend(labels.numpy())
-    
+
     print("\n" + "="*50)
-    print("TEST DATASET PERFORMANCE (CT ENCODER)")
+    print("TEST PERFORMANCE (CT ENCODER)")
     print("="*50)
-    print(classification_report(
-        all_labels,
-        all_preds,
-        target_names=[
-            "NSCLC (Non-Small Cell Lung Cancer)",
-            "SCLC (Small Cell Lung Cancer)"
-        ],
-        zero_division=0
-    ))
-    
+    print(classification_report(all_labels, all_preds, zero_division=0,
+          target_names=["NSCLC", "SCLC"]))
+
     cm = confusion_matrix(all_labels, all_preds)
-    plt.figure(figsize=(10, 8))
-    sns.heatmap(
-        cm,
-        annot=True,
-        fmt='d',
-        cmap='Blues',
-        xticklabels=["NSCLC", "SCLC"],
-        yticklabels=["NSCLC", "SCLC"]
-    )
-    plt.xlabel('Predicted')
-    plt.ylabel('Actual')
-    plt.title('Confusion Matrix - CT Encoder')
-    plt.tight_layout()
-    plt.show()
-    
-    unique, counts = torch.tensor(all_preds).unique(return_counts=True)
-    print("\nPrediction distribution:")
-    for cls, cnt in zip(unique.numpy(), counts.numpy()):
-        print(f"  Class {cls}: {cnt} predictions ({100*cnt/len(all_preds):.1f}%)")
+    plt.figure(figsize=(8, 6))
+    sns.heatmap(cm, annot=True, fmt='d', cmap='Blues',
+                xticklabels=["NSCLC", "SCLC"], yticklabels=["NSCLC", "SCLC"])
+    plt.xlabel('Predicted'); plt.ylabel('Actual')
+    plt.title('Confusion Matrix — CT Encoder'); plt.tight_layout(); plt.show()
+
+
+# ── Entry point ────────────────────────────────────────────────────────────────
 
 if __name__ == "__main__":
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    print(f"Using device: {device}\n")
-    
+    NUM_GENES = 1000
+    device    = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    print(f"Device: {device}")
+
     transform = transforms.Compose([
         transforms.Resize((128, 128)),
         transforms.ToTensor(),
-        transforms.Normalize(mean=[0.5], std=[0.5])
+        transforms.Normalize([0.5], [0.5]),
     ])
-    
-    train_loader = DataLoader(
-        CTDataset('train/_annotations.csv', 'train/', transform),
-        batch_size=64,
-        shuffle=True,
-        num_workers=2,
-        pin_memory=True
-    )
-    test_loader = DataLoader(
-        CTDataset('test/_annotations.csv', 'test/', transform),
-        batch_size=64,
-        num_workers=2,
-        pin_memory=True
-    )
-    
-    model = MultimodalCTDNAModel(embed_dim=128, seq_length=512).to(device)
-    
-    print("="*50)
-    print("TRAINING CT ENCODER")
-    print("="*50)
+    train_loader = DataLoader(CTDataset('train/_annotations.csv', 'train/', transform),
+                              batch_size=64, shuffle=True, num_workers=2, pin_memory=True)
+    test_loader  = DataLoader(CTDataset('test/_annotations.csv',  'test/',  transform),
+                              batch_size=64, num_workers=2, pin_memory=True)
+
+    model = RadiogenomicCLIP(num_genes=NUM_GENES, embed_dim=128, seq_length=512).to(device)
+
+    print("── CT encoder pre-training ──")
     train_ct_only(model, train_loader, device, epochs=5)
-    
     validate(test_loader, model, device)
-    
-    train_dna(model, device, epochs=3)
-    
-    print("\n" + "="*50)
-    print("TRAINING COMPLETE")
-    print("="*50)
+
+    print("\n── Radiogenomic CLIP training ──")
+    train_radiogenomic_clip(model, train_loader, device, NUM_GENES, epochs=5)
