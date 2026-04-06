@@ -5,6 +5,7 @@ from typing import Optional, Tuple
 
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+import nibabel as nib
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -17,6 +18,10 @@ from sklearn.metrics import classification_report, confusion_matrix, roc_auc_sco
 from sklearn.model_selection import StratifiedKFold
 from sklearn.preprocessing import StandardScaler
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
+# New imports required for the CT Volume Encoder
+import timm
+from einops import rearrange
 
 warnings.filterwarnings("ignore")
 
@@ -40,6 +45,10 @@ CLINICAL_COLS   = [
 GENOMIC_COLS = ["BAP1_mutation", "BAP1_cnv_deletion"]
 LABEL_COL    = "BAP1_genomic_alteration_present"
 SEQ_LENGTH   = 512
+
+# Standardizing to 80 slices based on dataset variance
+N_SLICES = 80
+CLIP_SPATIAL = 224
 
 
 # ── Metadata inspection ────────────────────────────────────────────────────────
@@ -83,7 +92,6 @@ def load_and_merge(mode: str = "2d") -> pd.DataFrame:
     if usc_only:
         df = df.merge(usc[["caseID"] + usc_only], on="caseID", how="left")
 
-    # merge variant_sequence from metadata.parquet if available
     if os.path.exists(META_PATH):
         meta   = pd.read_parquet(META_PATH)
         id_col = next((c for c in ["caseID", "case_id", "patient_id", "submitter_id"]
@@ -110,8 +118,67 @@ def load_and_merge(mode: str = "2d") -> pd.DataFrame:
         print(f"  [INFO] Dropped {before - len(df)} rows with >50% missing radiomic features")
 
     df[radiomic_cols] = df[radiomic_cols].fillna(df[radiomic_cols].median())
+    df[CLINICAL_COLS] = df[CLINICAL_COLS].fillna(df[CLINICAL_COLS].median())
     print(f"  Dataset: {len(df)} cases | BAP1+: {df[LABEL_COL].sum()} | BAP1-: {(df[LABEL_COL]==0).sum()}")
     return df
+
+
+class VolumeChannelProjector(nn.Module):
+    """
+    Learned 3→64 channel projection warm-started from the ViT patch embedding.
+    """
+    def __init__(self, in_channels: int = 3, out_channels: int = 64):
+        super().__init__()
+        self.proj = nn.Sequential(
+            nn.Conv2d(in_channels, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels), nn.GELU(),
+            nn.Conv2d(out_channels, out_channels, kernel_size=1, bias=False),
+            nn.BatchNorm2d(out_channels),
+        )
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj(x)   # (B, 64, H, W)
+
+    def init_from_timm_vit(self, patch_embed_weight: torch.Tensor):
+        """
+        Copy the first 64 filters of timm ViT's patch_embed weight.
+        Shape transition: [768, 3, 16, 16] -> mean spatial -> [64, 3, 1, 1]
+        """
+        w = (patch_embed_weight.data
+             .mean(dim=[2, 3])                      # Collapse the 16x16 kernel [768, 3]
+             [:64, :]                               # Take first 64 filters [64, 3]
+             .unsqueeze(-1).unsqueeze(-1))          # Reshape to Conv2d kernel [64, 3, 1, 1]
+        
+        self.proj[0].weight.data.copy_(w)
+        print("  [✓] VolumeChannelProjector warm-started from timm patch embedding")
+
+# ── CT Volume Extraction ───────────────────────────────────────────────────────
+
+def extract_ct_volume(nifti_path: str, n_slices: int = N_SLICES, spatial: int = CLIP_SPATIAL) -> torch.Tensor:
+    """
+    Loads a full 3D NIfTI, normalizes it, and resamples to a standard depth (n_slices)
+    and spatial resolution to match the 3DCTEncoder expectations.
+    Returns: Tensor of shape (n_slices, 3, spatial, spatial)
+    """
+    vol = nib.load(nifti_path).get_fdata().astype(np.float32)  # [W, H, D]
+    
+    # Convert to PyTorch expected 5D format for trilinear interp: [B, C, D, H, W]
+    t = torch.tensor(vol).unsqueeze(0).unsqueeze(0)            # [1, 1, W, H, D]
+    t = t.permute(0, 1, 4, 2, 3)                               # [1, 1, D, W, H]
+    
+    # Per-volume min-max normalization
+    lo, hi = t.min(), t.max()
+    t = (t - lo) / (hi - lo + 1e-8)
+    
+    # Standardize depth to n_slices and spatial down to 224x224
+    t = F.interpolate(t, size=(n_slices, spatial, spatial), 
+                      mode="trilinear", align_corners=False)
+    
+    t = t.squeeze(0).squeeze(0)                                # [n_slices, spatial, spatial]
+    
+    # Duplicate grey channel to 3 quasi-RGB channels for CLIP ViT input
+    t = t.unsqueeze(1).expand(-1, 3, -1, -1)                   # [n_slices, 3, spatial, spatial]
+    return t
 
 
 # ── Dataset ────────────────────────────────────────────────────────────────────
@@ -133,16 +200,29 @@ class RadiogenomicsDataset(Dataset):
         self.clinical  = torch.tensor(self.clin_scaler.transform(clin_vals), dtype=torch.float32)
         self.genomics  = torch.tensor(df[GENOMIC_COLS].values.astype(np.float32), dtype=torch.float32)
 
-        # raw sequences for DNASequenceEncoder; empty string signals missing
         self.sequences = df["variant_sequence"].tolist() \
                          if "variant_sequence" in df.columns else [""] * len(df)
+                         
+        # NIfTI paths for volumetric loading
+        self.nifti_paths = df["Image"].values if "Image" in df.columns else None
 
     def __len__(self): return len(self.labels)
 
     def __getitem__(self, idx):
+        # Fallback empty tensor for patients missing imaging data
+        ct_vol = torch.zeros(N_SLICES, 3, CLIP_SPATIAL, CLIP_SPATIAL)
+        if self.nifti_paths is not None:
+            path = self.nifti_paths[idx]
+            if path and os.path.exists(str(path)):
+                try:
+                    ct_vol = extract_ct_volume(path, n_slices=N_SLICES, spatial=CLIP_SPATIAL)
+                except Exception as e:
+                    print(f"  [WARN] volume load failed for {path}: {e}")
+                    
         return (self.radiomics[idx], self.genomics[idx],
                 self.clinical[idx], self.labels[idx],
-                self.sequences[idx] if pd.notna(self.sequences[idx]) else "")
+                self.sequences[idx] if pd.notna(self.sequences[idx]) else "",
+                ct_vol)
 
 
 # ── Encoders ───────────────────────────────────────────────────────────────────
@@ -156,50 +236,195 @@ def mlp_block(in_dim: int, hidden: int, out_dim: int, dropout: float = 0.3) -> n
 
 
 class RadiomicsEncoder(nn.Module):
-    """Tabular radiomic features -> L2-normalised embedding."""
     def __init__(self, in_dim: int, embed_dim: int = 128):
         super().__init__()
         self.net = mlp_block(in_dim, 256, embed_dim)
-
     def forward(self, x): return F.normalize(self.net(x), p=2, dim=1)
 
 
 class ClinicalEncoder(nn.Module):
-    """Clinical/imaging metadata -> L2-normalised embedding."""
     def __init__(self, in_dim: int = 7, embed_dim: int = 128):
         super().__init__()
         self.net = mlp_block(in_dim, 64, embed_dim, dropout=0.2)
-
     def forward(self, x): return F.normalize(self.net(x), p=2, dim=1)
 
 
-class CT3DEncoder(nn.Module):
+class SliceViTEncoder(nn.Module):
     """
-    Lightweight 3D CNN for volumetric kidney CT scans.
-    Input:  (B, 1, D, H, W) single-channel greyscale volume.
-    Output: (B, embed_dim)  L2-normalised embedding.
-    BatchNorm3d after each conv stabilises training on small medical cohorts.
+    Wraps timm's ViT-B/16 initialized from CLIP (LAION-2B) weights.
+    Extracts the CLS token from each slice independently.
     """
-    def __init__(self, embed_dim: int = 128):
+    def __init__(
+        self,
+        model_name: str = "vit_base_patch16_224_clip_laion2b",
+        pretrained: bool = True,
+        freeze_backbone: bool = False,
+        freeze_n_blocks: int = 8,
+    ):
+        super().__init__()
+        self.vit = timm.create_model(
+            model_name,
+            pretrained=pretrained,
+            num_classes=0,          
+        )
+        self.embed_dim = self.vit.embed_dim  
+
+        if freeze_backbone:
+            for p in self.vit.patch_embed.parameters():
+                p.requires_grad = False
+            self.vit.pos_embed.requires_grad = False
+            for i, block in enumerate(self.vit.blocks):
+                if i < freeze_n_blocks:
+                    for p in block.parameters():
+                        p.requires_grad = False
+            if hasattr(self.vit, "norm") and freeze_n_blocks >= len(self.vit.blocks):
+                for p in self.vit.norm.parameters():
+                    p.requires_grad = False
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.vit(x)   
+
+
+class LearnedPositionalEncoding1D(nn.Module):
+    """Missing class implementation required for CrossSliceAggregator"""
+    def __init__(self, seq_len: int, embed_dim: int):
+        super().__init__()
+        self.pos_embed = nn.Parameter(torch.zeros(1, seq_len, embed_dim))
+        nn.init.trunc_normal_(self.pos_embed, std=0.02)
+        
+    def forward(self, x):
+        return x + self.pos_embed
+
+
+class CrossSliceAggregator(nn.Module):
+    """
+    Transformer encoder over the slice sequence.
+    Prepends a learnable [VOL] token whose final embedding is the volume CLS.
+    """
+    def __init__(
+        self,
+        n_slices: int = N_SLICES,
+        slice_embed_dim: int = 768,
+        agg_embed_dim: int = 512,
+        n_heads: int = 8,
+        n_layers: int = 4,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.input_proj = nn.Linear(slice_embed_dim, agg_embed_dim)
+        self.vol_cls = nn.Parameter(torch.zeros(1, 1, agg_embed_dim))
+        nn.init.trunc_normal_(self.vol_cls, std=0.02)
+        self.pos_enc = LearnedPositionalEncoding1D(n_slices + 1, agg_embed_dim)
+ 
+        encoder_layer = nn.TransformerEncoderLayer(
+            d_model=agg_embed_dim,
+            nhead=n_heads,
+            dim_feedforward=agg_embed_dim * 4,
+            dropout=dropout,
+            activation="gelu",
+            batch_first=True,
+            norm_first=True,   
+        )
+        self.transformer = nn.TransformerEncoder(encoder_layer, num_layers=n_layers)
+        self.norm = nn.LayerNorm(agg_embed_dim)
+ 
+    def forward(self, slice_tokens: torch.Tensor) -> torch.Tensor:
+        B = slice_tokens.shape[0]
+        x = self.input_proj(slice_tokens)             
+        vol_cls = self.vol_cls.expand(B, -1, -1)      
+        x = torch.cat([vol_cls, x], dim=1)            
+        x = self.pos_enc(x)                           
+        x = self.transformer(x)                       
+        x = self.norm(x)
+        vol_embedding = x[:, 0, :]                    
+        return vol_embedding
+ 
+
+class ProjectionHead(nn.Module):
+    def __init__(
+        self,
+        in_dim: int = 512,
+        hidden_dim: int = 512,
+        out_dim: int = 256,
+        dropout: float = 0.1,
+    ):
         super().__init__()
         self.net = nn.Sequential(
-            nn.Conv3d(1,  16,  3, padding=1), nn.BatchNorm3d(16),  nn.ReLU(), nn.MaxPool3d(2),
-            nn.Conv3d(16, 32,  3, padding=1), nn.BatchNorm3d(32),  nn.ReLU(), nn.MaxPool3d(2),
-            nn.Conv3d(32, 64,  3, padding=1), nn.BatchNorm3d(64),  nn.ReLU(), nn.MaxPool3d(2),
-            nn.Conv3d(64, 128, 3, padding=1), nn.BatchNorm3d(128), nn.ReLU(),
-            nn.AdaptiveAvgPool3d((1, 1, 1)), nn.Flatten(),
-            nn.Linear(128, embed_dim),
+            nn.Linear(in_dim, hidden_dim),
+            nn.GELU(),
+            nn.LayerNorm(hidden_dim),
+            nn.Dropout(dropout),
+            nn.Linear(hidden_dim, out_dim),
+        )
+ 
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.normalize(self.net(x), dim=-1)
+
+
+class CTVolumeEncoder(nn.Module):
+    """
+    End-to-end 3D CT encoder for TCGA-KIRC.
+    """
+    def __init__(
+        self,
+        n_slices: int = N_SLICES,
+        img_size: int = CLIP_SPATIAL,
+        vit_model: str = "vit_base_patch16_clip_224", 
+        vit_pretrained: bool = True,
+        freeze_n_vit_blocks: int = 8,
+        agg_embed_dim: int = 512,
+        agg_n_heads: int = 8,
+        agg_n_layers: int = 4,
+        proj_out_dim: int = 256,
+        dropout: float = 0.1,
+    ):
+        super().__init__()
+        self.n_slices = n_slices
+        self.img_size = img_size
+
+        self.slice_encoder = SliceViTEncoder(
+            model_name=vit_model,
+            pretrained=vit_pretrained,
+            freeze_backbone=True,
+            freeze_n_blocks=freeze_n_vit_blocks,
+        )
+        slice_embed_dim = self.slice_encoder.embed_dim
+
+        self.aggregator = CrossSliceAggregator(
+            n_slices=n_slices,
+            slice_embed_dim=slice_embed_dim,
+            agg_embed_dim=agg_embed_dim,
+            n_heads=agg_n_heads,
+            n_layers=agg_n_layers,
+            dropout=dropout,
         )
 
-    def forward(self, x): return F.normalize(self.net(x), p=2, dim=1)
+        self.proj_head = ProjectionHead(
+            in_dim=agg_embed_dim,
+            hidden_dim=agg_embed_dim,
+            out_dim=proj_out_dim,
+            dropout=dropout,
+        )
+
+    def forward(self, slices: torch.Tensor) -> dict:
+        B, S, C, H, W = slices.shape
+        assert S == self.n_slices, f"Expected {self.n_slices} slices, got {S}"
+
+        flat_slices = rearrange(slices, "b s c h w -> (b s) c h w")
+        flat_tokens = self.slice_encoder(flat_slices)
+        slice_tokens = rearrange(flat_tokens, "(b s) d -> b s d", b=B, s=S)
+
+        vol_cls = self.aggregator(slice_tokens)
+        embedding = self.proj_head(vol_cls)
+
+        return {
+            "embedding": embedding,
+            "vol_cls": vol_cls,
+            "slice_tokens": slice_tokens,
+        }
 
 
 class DNASequenceEncoder(nn.Module):
-    """
-    Conv1D encoder for raw nucleotide sequences from variant_sequence column.
-    Input:  list[str] of ATCG strings, or (B, 4, seq_length) one-hot tensor.
-    Output: (B, embed_dim) embedding; rows with empty/missing sequences are zeroed.
-    """
     def __init__(self, embed_dim: int = 128, seq_length: int = SEQ_LENGTH):
         super().__init__()
         self.seq_length = seq_length
@@ -232,23 +457,11 @@ class DNASequenceEncoder(nn.Module):
         emb = F.normalize(self.proj(self.net(x)), p=2, dim=1)
         if valid_mask is not None:
             emb = emb.clone()
-            emb[~valid_mask.to(emb.device)] = 0.0   # zero-out missing sequences
+            emb[~valid_mask.to(emb.device)] = 0.0
         return emb, valid_mask
 
 
 class MutationEncoder(nn.Module):
-    """
-    Transformer encoder for somatic mutation profiles (gene x patient matrix).
-
-    Input:  (B, G) float tensor.
-            Rows = patients, columns = genes/tumour features.
-            Values in [0, 1]: binary presence/absence, VAF, copy-number ratio, etc.
-    Output: (B, embed_dim) L2-normalised embedding.
-
-    Each gene is a token: learned identity embedding + linear projection of its
-    scalar value. A small transformer captures gene co-occurrence; genes with
-    value 0 are masked from attention to avoid noise domination.
-    """
     def __init__(self, num_genes: int, embed_dim: int = 128,
                  nhead: int = 4, num_layers: int = 2, dropout: float = 0.1):
         super().__init__()
@@ -278,11 +491,6 @@ class MutationEncoder(nn.Module):
 
 
 class GenomicFusion(nn.Module):
-    """
-    Fuses DNASequenceEncoder and MutationEncoder embeddings.
-    Cross-attention: sequence queries mutation context, then concat + MLP.
-    Falls back gracefully to whichever single modality is available.
-    """
     def __init__(self, embed_dim: int = 128, nhead: int = 4):
         super().__init__()
         self.cross_attn = nn.MultiheadAttention(embed_dim, nhead, batch_first=True)
@@ -305,25 +513,11 @@ class GenomicFusion(nn.Module):
 # ── Full model ─────────────────────────────────────────────────────────────────
 
 class RadiogenomicCLIP(nn.Module):
-    """
-    Contrastive radiogenomics model for TCGA-KIRC (BAP1 alteration).
-
-    Modalities
-    ----------
-    ct_volume       (B,1,D,H,W)  -> CT3DEncoder
-    radiomics       (B, R)        -> RadiomicsEncoder
-    variant_sequence list[str]    -> DNASequenceEncoder
-    mutation_matrix (B, G)        -> MutationEncoder  (vals in [0,1])
-    clinical        (B, C)        -> ClinicalEncoder
-
-    All encoders project to the same embed_dim space.
-    Training: symmetric InfoNCE across modality pairs + cross-entropy on BAP1 label.
-    """
     def __init__(self, radiomic_dim: int, num_genes: int,
                  clinical_dim: int = 7, embed_dim: int = 128,
                  seq_length: int = SEQ_LENGTH):
         super().__init__()
-        self.ct_encoder     = CT3DEncoder(embed_dim)
+        self.ct_encoder     = CTVolumeEncoder(n_slices=N_SLICES, img_size=CLIP_SPATIAL, proj_out_dim=embed_dim)
         self.radiomic_enc   = RadiomicsEncoder(radiomic_dim, embed_dim)
         self.clinical_enc   = ClinicalEncoder(clinical_dim, embed_dim)
         self.dna_encoder    = DNASequenceEncoder(embed_dim, seq_length)
@@ -342,7 +536,6 @@ class RadiogenomicCLIP(nn.Module):
     def encode_genomic(self, sequences=None, mutation_matrix=None):
         seq_emb = self.dna_encoder(sequences)[0] if sequences is not None else None
         mut_emb = self.mut_encoder(mutation_matrix) if mutation_matrix is not None else None
-        # if all sequences in batch are empty, treat as missing
         if seq_emb is not None and isinstance(sequences, list) and all(s == "" for s in sequences):
             seq_emb = None
         return self.genomic_fusion(seq_emb, mut_emb)
@@ -352,8 +545,13 @@ class RadiogenomicCLIP(nn.Module):
         rad_emb  = self.radiomic_enc(radiomics)
         clin_emb = self.clinical_enc(clinical)
         gen_emb  = self.encode_genomic(sequences, mutation_matrix)
-        ct_emb   = self.ct_encoder(ct_volume) if ct_volume is not None else None
-        fused    = torch.cat([rad_emb, clin_emb, gen_emb], dim=1)
+        
+        # Pull normalized 'embedding' out of the CTVolumeEncoder dict
+        ct_emb = None
+        if ct_volume is not None:
+            ct_emb = self.ct_encoder(ct_volume)["embedding"]
+            
+        fused = torch.cat([rad_emb, clin_emb, gen_emb], dim=1)
         return rad_emb, clin_emb, gen_emb, ct_emb, self.classifier(fused)
 
     def info_nce_loss(self, a: torch.Tensor, b: torch.Tensor) -> torch.Tensor:
@@ -388,11 +586,21 @@ def train_epoch(model, loader, optimizer, device, class_weights, lambda_c=0.4) -
     totals = {"total": 0.0, "contrastive": 0.0, "cls": 0.0}
     correct, total = 0, 0
 
-    for rad, gen_bin, clin, labels, seqs in loader:
+    for rad, gen_bin, clin, labels, seqs, ct_vols in loader:
         rad, clin, labels = rad.to(device), clin.to(device), labels.to(device)
+        
+        # Check if the volume is entirely 0 (meaning missing path/failed load)
+        has_img = ct_vols.abs().sum(dim=[1,2,3,4]) > 0
+        img_in  = ct_vols.to(device) if has_img.any() else None
+        
         rad_e, clin_e, gen_e, ct_e, logits = model(
-            rad, clin, sequences=list(seqs), mutation_matrix=gen_bin.to(device)
+            rad, clin, sequences=list(seqs), mutation_matrix=gen_bin.to(device), ct_volume=img_in
         )
+        
+        if ct_e is not None and not has_img.all():
+            ct_e = ct_e.clone()
+            ct_e[~has_img] = 0.0
+            
         loss, bd = crgp_loss(model, rad_e, clin_e, gen_e, ct_e,
                              logits, labels, class_weights, lambda_c)
         optimizer.zero_grad(); loss.backward()
@@ -411,10 +619,13 @@ def evaluate(model, loader, device, class_weights) -> dict:
     model.eval()
     preds_all, labels_all, probs_all = [], [], []
 
-    for rad, gen_bin, clin, labels, seqs in loader:
+    for rad, gen_bin, clin, labels, seqs, ct_vols in loader:
         rad, clin = rad.to(device), clin.to(device)
+        has_img = ct_vols.abs().sum(dim=[1,2,3,4]) > 0
+        img_in  = ct_vols.to(device) if has_img.any() else None
+        
         _, _, _, _, logits = model(rad, clin, sequences=list(seqs),
-                                   mutation_matrix=gen_bin.to(device))
+                                   mutation_matrix=gen_bin.to(device), ct_volume=img_in)
         preds_all.extend(logits.argmax(1).cpu().numpy())
         labels_all.extend(labels.numpy())
         probs_all.extend(F.softmax(logits, dim=1)[:, 1].cpu().numpy())
@@ -486,10 +697,13 @@ def plot_pca_latents(model, dataset, device, save_path="crgp_pca.png"):
     model.eval()
     with torch.no_grad():
         batch = next(iter(DataLoader(dataset, batch_size=len(dataset))))
-        rad, gen_bin, clin, labels, seqs = batch
+        rad, gen_bin, clin, labels, seqs, ct_vols = batch
+        has_img = ct_vols.abs().sum(dim=[1,2,3,4]) > 0
+        img_in  = ct_vols.to(device) if has_img.any() else None
+        
         rad_e, clin_e, gen_e, _, _ = model(
             rad.to(device), clin.to(device),
-            sequences=list(seqs), mutation_matrix=gen_bin.to(device)
+            sequences=list(seqs), mutation_matrix=gen_bin.to(device), ct_volume=img_in
         )
     labels_np = labels.numpy()
     all_embs  = np.concatenate([rad_e.cpu().numpy(), gen_e.cpu().numpy(), clin_e.cpu().numpy()])
